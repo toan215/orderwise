@@ -1,7 +1,10 @@
 import { Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { RedisModule } from './redis/redis.module';
+import { SanitizeResponseInterceptor } from './common/sanitize.interceptor';
 import { AuthModule } from './auth/auth.module';
 import { ShopsModule } from './shops/shops.module';
 import { ProductsModule } from './products/products.module';
@@ -16,6 +19,7 @@ import { AiModule } from './ai/ai.module';
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
     PrismaModule,
+    RedisModule,
     HealthModule,
     AuthModule,
     ShopsModule,
@@ -27,5 +31,6 @@ import { AiModule } from './ai/ai.module';
     WebChatModule,
     AiModule,
   ],
+  providers: [{ provide: APP_INTERCEPTOR, useClass: SanitizeResponseInterceptor }],
 })
 export class AppModule {}

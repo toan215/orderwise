@@ -1,17 +1,28 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, UseGuards } from '@nestjs/common';
-import { Request } from 'express';
+import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import type { Request, Response } from 'express';
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from '../common/jwt-auth.guard';
+import { ACCESS_COOKIE, REFRESH_COOKIE, clearAuthCookies, setAuthCookies } from './auth.cookies';
 
+/**
+ * Tokens travel only as HttpOnly cookies; response bodies never contain them,
+ * so page scripts (and any injected XSS) cannot read or exfiltrate a session.
+ */
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly auth: AuthService) {}
+  constructor(
+    private readonly auth: AuthService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Post('register')
-  register(@Body() dto: RegisterDto) {
-    return this.auth.register(dto.email, dto.password, dto.fullName, dto.phone);
+  async register(@Body() dto: RegisterDto, @Res({ passthrough: true }) res: Response) {
+    const { user, ...tokens } = await this.auth.register(dto.email, dto.password, dto.fullName, dto.phone);
+    setAuthCookies(res, this.config, tokens);
+    return { user };
   }
 
   @UseGuards(JwtAuthGuard)
@@ -23,13 +34,31 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  login(@Body() dto: LoginDto) {
-    return this.auth.login(dto.email, dto.password);
+  async login(@Body() dto: LoginDto, @Res({ passthrough: true }) res: Response) {
+    const { user, ...tokens } = await this.auth.login(dto.email, dto.password);
+    setAuthCookies(res, this.config, tokens);
+    return { user };
   }
 
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
-  refresh(@Body('refreshToken') token: string) {
-    return this.auth.refresh(token);
+  async refresh(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    try {
+      const tokens = await this.auth.refresh(req.cookies?.[REFRESH_COOKIE]);
+      setAuthCookies(res, this.config, tokens);
+      return { ok: true };
+    } catch (e) {
+      clearAuthCookies(res, this.config);
+      throw e;
+    }
+  }
+
+  /** Works with an expired access token: it only needs to know which jti to revoke. */
+  @Post('logout')
+  @HttpCode(HttpStatus.OK)
+  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    await this.auth.logout(req.cookies?.[ACCESS_COOKIE], req.cookies?.[REFRESH_COOKIE]);
+    clearAuthCookies(res, this.config);
+    return { ok: true };
   }
 }

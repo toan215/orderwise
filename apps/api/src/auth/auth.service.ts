@@ -1,13 +1,15 @@
 import {
   ConflictException,
   Injectable,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import * as bcrypt from 'bcryptjs';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { createHash } from 'crypto';
+import { SessionService } from './session.service';
 import { ROLE_CAPABILITIES } from '@orderwise/shared';
 import type { MemberRole } from '@orderwise/prisma';
 
@@ -17,26 +19,61 @@ export interface AuthUser {
   fullName: string;
 }
 
+/** Claims carried by an access token: identity + the jti tracked in Redis. */
+export interface AccessPayload extends AuthUser {
+  jti: string;
+  exp?: number;
+}
+
+/** Refresh tokens also remember the access jti issued with them so rotation can revoke it. */
+export interface RefreshPayload extends AuthUser {
+  jti: string;
+  ajti?: string;
+}
+
+export interface TokenPair {
+  accessToken: string;
+  refreshToken: string;
+}
+
+function authError(code: string, message: string) {
+  return new UnauthorizedException({ statusCode: 401, code, message });
+}
+
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
+    private readonly sessions: SessionService,
   ) {}
 
-  private hashToken(token: string): string {
-    return createHash('sha256').update(token).digest('hex');
+  private refreshSecret(): string {
+    return this.config.get<string>('JWT_REFRESH_SECRET')!;
   }
 
-  private sign(payload: AuthUser) {
-    const accessExp = this.config.get<string>('JWT_ACCESS_TTL', '900');
-    const access = this.jwt.sign(payload, { expiresIn: `${accessExp}s` });
-    const refresh = this.jwt.sign(payload, {
-      secret: this.config.get<string>('JWT_REFRESH_SECRET'),
-      expiresIn: `${this.config.get<string>('JWT_REFRESH_TTL', '604800')}s`,
+  /** Signs a fresh access+refresh pair and registers both jti in Redis. */
+  private async issue(user: AuthUser): Promise<TokenPair> {
+    const base: AuthUser = { id: user.id, email: user.email, fullName: user.fullName };
+    const accessJti = randomUUID();
+    const refreshJti = randomUUID();
+    const accessToken = this.jwt.sign(base, {
+      jwtid: accessJti,
+      expiresIn: this.sessions.accessTtlSec,
     });
-    return { accessToken: access, refreshToken: refresh };
+    const refreshToken = this.jwt.sign(
+      { ...base, ajti: accessJti },
+      {
+        secret: this.refreshSecret(),
+        jwtid: refreshJti,
+        expiresIn: this.sessions.refreshTtlSec,
+      },
+    );
+    await this.sessions.register(user.id, accessJti, refreshJti);
+    return { accessToken, refreshToken };
   }
 
   async register(email: string, password: string, fullName: string, phone?: string) {
@@ -48,16 +85,9 @@ export class AuthService {
       data: { email, passwordHash, fullName, phone },
     });
 
-    const tokens = this.sign({ id: user.id, email: user.email, fullName: user.fullName });
-    await this.prisma.refreshToken.create({
-      data: {
-        tokenHash: this.hashToken(tokens.refreshToken),
-        userId: user.id,
-        expiresAt: new Date(Date.now() + 604800_000),
-      },
-    });
-
-    return { user, ...tokens };
+    const tokens = await this.issue(user);
+    const { passwordHash: _ph, deletedAt: _d, ...safe } = user;
+    return { user: safe, ...tokens };
   }
 
   async login(email: string, password: string) {
@@ -65,16 +95,9 @@ export class AuthService {
     if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new UnauthorizedException('Invalid credentials');
     }
+    if (user.status !== 'ACTIVE') throw new UnauthorizedException('Invalid credentials');
 
-    const tokens = this.sign({ id: user.id, email: user.email, fullName: user.fullName });
-    await this.prisma.refreshToken.create({
-      data: {
-        tokenHash: this.hashToken(tokens.refreshToken),
-        userId: user.id,
-        expiresAt: new Date(Date.now() + 604800_000),
-      },
-    });
-
+    const tokens = await this.issue(user);
     const { passwordHash: _ph, deletedAt: _d, ...safe } = user;
     return { user: safe, ...tokens };
   }
@@ -104,32 +127,59 @@ export class AuthService {
     return { user: safe, shops };
   }
 
-  async refresh(token: string) {
+  /**
+   * Rotates a refresh token. The old refresh jti is single-use: presenting a
+   * validly-signed token whose jti is already gone means it was replayed, so
+   * every session of that user is purged.
+   */
+  async refresh(token: string | undefined): Promise<TokenPair> {
+    if (!token) throw authError('AUTH_TOKEN_INVALID', 'Missing refresh token');
+
+    let payload: RefreshPayload;
     try {
-      const payload = this.jwt.verify(token, {
-        secret: this.config.get<string>('JWT_REFRESH_SECRET'),
-      }) as AuthUser;
-      const record = await this.prisma.refreshToken.findUnique({
-        where: { tokenHash: this.hashToken(token) },
-      });
-      if (!record || record.revokedAt || record.expiresAt < new Date()) {
-        throw new UnauthorizedException('Invalid refresh token');
-      }
-      await this.prisma.refreshToken.update({
-        where: { id: record.id },
-        data: { revokedAt: new Date() },
-      });
-      const tokens = this.sign(payload);
-      await this.prisma.refreshToken.create({
-        data: {
-          tokenHash: this.hashToken(tokens.refreshToken),
-          userId: payload.id,
-          expiresAt: new Date(Date.now() + 604800_000),
-        },
-      });
-      return tokens;
+      payload = this.jwt.verify<RefreshPayload>(token, { secret: this.refreshSecret() });
     } catch {
-      throw new UnauthorizedException('Invalid refresh token');
+      throw authError('AUTH_TOKEN_INVALID', 'Invalid refresh token');
+    }
+    if (!payload.jti) throw authError('AUTH_TOKEN_INVALID', 'Invalid refresh token');
+
+    const owner = await this.sessions.consumeRefresh(payload.jti);
+    if (!owner || owner !== payload.id) {
+      await this.sessions.revokeAllForUser(payload.id);
+      this.logger.warn(`Refresh token reuse detected for user ${payload.id}; all sessions revoked`);
+      throw authError('AUTH_REFRESH_REUSE_DETECTED', 'Refresh token reuse detected');
+    }
+    if (payload.ajti) await this.sessions.revokeAccess(payload.ajti);
+
+    const user = await this.prisma.user.findUnique({ where: { id: payload.id } });
+    if (!user || user.status !== 'ACTIVE') {
+      await this.sessions.revokeAllForUser(payload.id);
+      throw authError('AUTH_TOKEN_REVOKED', 'Account is not active');
+    }
+    return this.issue(user);
+  }
+
+  /** Revokes the jti of whichever tokens the caller still holds. Never throws for bad tokens. */
+  async logout(accessToken?: string, refreshToken?: string): Promise<void> {
+    if (accessToken) {
+      try {
+        const p = this.jwt.verify<AccessPayload>(accessToken, { ignoreExpiration: true });
+        if (p.jti) await this.sessions.revokeAccess(p.jti);
+      } catch {
+        /* unverifiable token: nothing to revoke */
+      }
+    }
+    if (refreshToken) {
+      try {
+        const p = this.jwt.verify<RefreshPayload>(refreshToken, {
+          secret: this.refreshSecret(),
+          ignoreExpiration: true,
+        });
+        if (p.jti) await this.sessions.revokeRefresh(p.jti);
+        if (p.ajti) await this.sessions.revokeAccess(p.ajti);
+      } catch {
+        /* unverifiable token: nothing to revoke */
+      }
     }
   }
 }
