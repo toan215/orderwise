@@ -1,0 +1,385 @@
+// Orderwise - proposed target schema (PostgreSQL), drawn in drawDB on 2026-12-15.
+// Naming: Shop/shopId. Inventory: 2 counters + ledger (DECIDED).
+// DECIDED: D3 embedding vector(1536); D5 roles OWNER/STAFF + can_view_full_pii.
+// Not a migration: code (onHold, stockedOut, StockMovement, AWAITING_* statuses) must be migrated to match.
+
+Enum user_status { ACTIVE DISABLED }
+Enum member_role { OWNER STAFF }
+Enum channel_provider { MESSENGER ZALO_OA WEB_CHAT }
+Enum control_mode { AI_ACTIVE NEEDS_HUMAN_REVIEW HUMAN_TAKEOVER PAUSED_BY_ERROR CLOSED }
+Enum dialogue_stage { GREETING_AND_QA COLLECTING_ORDER_INFO AWAITING_FINAL_CONFIRM PENDING_MERCHANT_REVIEW ORDER_COMPLETED CANCELLED_OR_EXPIRED }
+Enum escalation_reason { OUT_OF_POLICY CUSTOM_DISCOUNT_OR_SHIP POST_CONFIRM_CHANGE LOW_CONFIDENCE CUSTOMER_REQUEST }
+Enum message_direction { INBOUND OUTBOUND }
+Enum sender_type { CUSTOMER AI STAFF }
+Enum delivery_status { PENDING SENT DELIVERED FAILED }
+Enum order_status { DRAFT PENDING_REVIEW CONFIRMED CANCELLED }
+Enum fulfillment_status { UNFULFILLED PACKING SHIPPING DELIVERED RETURN_REQUESTED RETURNED CANCELLED }
+Enum payment_status { UNPAID PAID REFUNDED }
+Enum holding_status { ACTIVE RELEASED CONVERTED EXPIRED }
+Enum ledger_type { INBOUND RESERVE RELEASE ONLINE_SALE IN_STORE_SALE ADJUSTMENT RESTOCK }
+Enum knowledge_source { PRODUCT POLICY FAQ LEARNED_FEEDBACK }
+Enum feedback_status { PENDING_SCRUB PENDING_EMBED EMBEDDED FAILED }
+Enum notif_type { NEW_MESSAGE NEEDS_REVIEW LOW_STOCK IN_STORE_CONFLICT CHANNEL_ERROR }
+
+Table User {
+  id varchar [pk]
+  email varchar [unique, not null]
+  password_hash varchar [not null, note: 'Never selected in standard API queries']
+  full_name varchar [not null]
+  phone varchar
+  status user_status [not null, default: 'ACTIVE']
+  created_at timestamp [not null, default: `now()`]
+}
+
+Table Shop {
+  id varchar [pk]
+  name varchar [not null]
+  slug varchar [unique, not null]
+  currency varchar [not null, default: 'VND']
+  timezone varchar [not null, default: 'Asia/Ho_Chi_Minh']
+  inventory_hold_ttl_minutes int [not null, default: 30, note: 'Configurable per shop']
+  enabled_payment_methods jsonb [not null, note: 'COD, bank transfer/QR, in-store... configured per shop']
+  created_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+Table ShopMember {
+  id varchar [pk]
+  shop_id varchar [not null]
+  user_id varchar [not null]
+  role member_role [not null, note: 'DECIDED D5: OWNER/STAFF + can_view_full_pii (replaces OWNER/MANAGER/SELLER/VIEWER)']
+  can_view_full_pii boolean [not null, default: false, note: 'VIEW_FULL_PII']
+  indexes {
+    (shop_id, user_id) [unique]
+    user_id
+  }
+}
+
+Table Channel {
+  id varchar [pk]
+  shop_id varchar [not null]
+  provider channel_provider [not null]
+  external_account_id varchar [note: 'Page ID / OA ID']
+  encrypted_credentials text [note: 'AES-256-GCM']
+  encrypted_webhook_secret text
+  is_active boolean [not null, default: true]
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (shop_id, provider, external_account_id) [unique]
+  }
+}
+
+Table Product {
+  id varchar [pk]
+  shop_id varchar [not null]
+  name varchar [not null]
+  description text
+  category varchar
+  is_active boolean [not null, default: true]
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+  indexes {
+    (shop_id, is_active)
+  }
+}
+
+Table ProductVariant {
+  id varchar [pk]
+  shop_id varchar [not null]
+  product_id varchar [not null]
+  sku varchar [not null]
+  color varchar
+  size varchar
+  price numeric(12,2) [not null]
+  indexes {
+    (shop_id, sku) [unique]
+    product_id
+  }
+}
+
+Table ProductMedia {
+  id varchar [pk]
+  product_id varchar [not null]
+  url varchar [not null, note: 'Cloudinary']
+  sort_order int [not null, default: 0]
+}
+
+Table InventoryItem {
+  id varchar [pk]
+  shop_id varchar [not null]
+  variant_id varchar [unique, not null]
+  on_hand int [not null, default: 0, note: 'DECIDED: physical stock. CHECK on_hand >= 0. Lock rows ORDER BY variant_id']
+  reserved int [not null, default: 0, note: 'DECIDED: CHECK reserved >= 0. ATS = on_hand - reserved, UI shows max(ATS,0). on_hand < reserved allowed only via IN_STORE_SALE, which raises IN_STORE_CONFLICT']
+  low_stock_threshold int [not null, default: 0]
+  updated_at timestamp [not null]
+  indexes {
+    shop_id
+  }
+}
+
+Table StockHolding {
+  id varchar [pk]
+  shop_id varchar [not null]
+  inventory_item_id varchar [not null]
+  order_id varchar [not null]
+  quantity int [not null]
+  status holding_status [not null, default: 'ACTIVE']
+  expires_at timestamp [not null, note: 'created_at + shop.inventory_hold_ttl_minutes']
+  released_at timestamp
+  indexes {
+    (status, expires_at)
+    order_id
+  }
+}
+
+Table InventoryLedger {
+  id varchar [pk]
+  shop_id varchar [not null]
+  inventory_item_id varchar [not null]
+  type ledger_type [not null, note: 'RESTOCK = stock returned after cancel/return']
+  on_hand_delta int [not null, default: 0, note: 'Signed change of on_hand. ONLINE_SALE changes both counters, so two delta columns (not one quantity)']
+  reserved_delta int [not null, default: 0, note: 'Signed change of reserved']
+  on_hand_after int [not null]
+  reserved_after int [not null]
+  order_id varchar
+  actor_id varchar
+  reason text [note: 'Required for ADJUSTMENT']
+  created_at timestamp [not null, default: `now()`, note: 'Append-only, immutable']
+  indexes {
+    (shop_id, created_at)
+    (inventory_item_id, created_at)
+  }
+}
+
+Table Policy {
+  id varchar [pk]
+  shop_id varchar [not null]
+  topic varchar [not null, note: 'SHIPPING | PAYMENT | RETURN | PROMOTION']
+  content text [not null]
+  updated_at timestamp [not null]
+  indexes {
+    (shop_id, topic)
+  }
+}
+
+Table FAQEntry {
+  id varchar [pk]
+  shop_id varchar [not null]
+  question text [not null]
+  answer text [not null]
+}
+
+Table Customer {
+  id varchar [pk]
+  shop_id varchar [not null]
+  channel_id varchar [not null]
+  external_id varchar [not null, note: 'PSID / Zalo user id / web-chat token']
+  display_name varchar
+  phone varchar [note: 'Masked unless VIEW_FULL_PII']
+  address text [note: 'Masked unless VIEW_FULL_PII']
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (channel_id, external_id) [unique]
+    shop_id
+  }
+}
+
+Table Conversation {
+  id varchar [pk]
+  shop_id varchar [not null]
+  channel_id varchar [not null]
+  customer_id varchar [not null]
+  control_mode control_mode [not null, default: 'AI_ACTIVE']
+  dialogue_stage dialogue_stage [not null, default: 'GREETING_AND_QA']
+  escalation_reason escalation_reason
+  assigned_to_id varchar
+  last_message_at timestamp
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+  indexes {
+    (shop_id, control_mode, last_message_at)
+    customer_id
+  }
+}
+
+Table Message {
+  id varchar [pk]
+  shop_id varchar [not null]
+  channel_id varchar [not null]
+  conversation_id varchar [not null]
+  external_message_id varchar [note: 'Webhook dedup']
+  direction message_direction [not null]
+  sender_type sender_type [not null]
+  sender_user_id varchar
+  content text [not null, note: 'Sanitized at DTO mapping, rendered as escaped text']
+  delivery_status delivery_status [not null, default: 'PENDING']
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (channel_id, external_message_id) [unique]
+    (conversation_id, created_at)
+  }
+}
+
+Table Order {
+  id varchar [pk]
+  shop_id varchar [not null]
+  order_code varchar [not null, note: 'e.g. ORD-2027-001']
+  conversation_id varchar
+  customer_id varchar
+  status order_status [not null, default: 'DRAFT']
+  fulfillment_status fulfillment_status [not null, default: 'UNFULFILLED']
+  payment_status payment_status [not null, default: 'UNPAID']
+  payment_method varchar
+  recipient_name varchar
+  phone varchar
+  shipping_address text
+  notes text
+  subtotal numeric(12,2) [not null]
+  shipping_fee numeric(12,2) [not null, default: 0]
+  discount numeric(12,2) [not null, default: 0]
+  total numeric(12,2) [not null]
+  hold_expires_at timestamp
+  confirmed_at timestamp
+  cancelled_at timestamp
+  cancel_reason varchar
+  created_by_user_id varchar
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+  indexes {
+    (shop_id, order_code) [unique]
+    (shop_id, status)
+    (status, hold_expires_at)
+  }
+}
+
+Table OrderItem {
+  id varchar [pk]
+  order_id varchar [not null]
+  variant_id varchar [not null]
+  sku_snapshot varchar [not null]
+  name_snapshot varchar [not null]
+  unit_price numeric(12,2) [not null]
+  quantity int [not null]
+  indexes {
+    order_id
+  }
+}
+
+Table IdempotencyKey {
+  id varchar [pk]
+  shop_id varchar [not null]
+  key varchar [not null, note: 'Idempotency-Key header, UUIDv4']
+  endpoint varchar [not null]
+  resource_id varchar
+  response_snapshot jsonb
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (shop_id, key) [unique]
+  }
+}
+
+Table KnowledgeChunk {
+  id varchar [pk]
+  shop_id varchar [not null]
+  source_type knowledge_source [not null]
+  source_id varchar
+  content text [not null]
+  embedding vector [note: 'pgvector, HNSW vector_cosine_ops. DECIDED D3: vector(1536)']
+  updated_at timestamp [not null]
+  indexes {
+    (shop_id, source_type)
+  }
+}
+
+Table AiFeedbackDataset {
+  id varchar [pk]
+  shop_id varchar [not null]
+  conversation_id varchar [not null]
+  order_id varchar
+  customer_inquiry text [not null]
+  context jsonb
+  owner_resolution text [not null]
+  scrubbed_text text [note: 'PII removed before embedding']
+  status feedback_status [not null, default: 'PENDING_SCRUB']
+  knowledge_chunk_id varchar
+  resolved_by_user_id varchar [not null]
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (shop_id, status)
+  }
+}
+
+Table AuditLog {
+  id varchar [pk]
+  shop_id varchar [not null]
+  actor_id varchar
+  entity_type varchar [not null]
+  entity_id varchar [not null]
+  action varchar [not null]
+  before_state jsonb
+  after_state jsonb
+  created_at timestamp [not null, default: `now()`, note: 'Immutable']
+  indexes {
+    (shop_id, created_at)
+    (entity_type, entity_id)
+  }
+}
+
+Table Notification {
+  id varchar [pk]
+  shop_id varchar [not null]
+  user_id varchar
+  type notif_type [not null]
+  payload jsonb
+  read_at timestamp
+  created_at timestamp [not null, default: `now()`]
+  indexes {
+    (shop_id, read_at)
+  }
+}
+
+Ref: ShopMember.shop_id > Shop.id [delete: cascade]
+Ref: ShopMember.user_id > User.id [delete: cascade]
+Ref: Channel.shop_id > Shop.id [delete: cascade]
+Ref: Product.shop_id > Shop.id [delete: cascade]
+Ref: ProductVariant.shop_id > Shop.id [delete: cascade]
+Ref: ProductVariant.product_id > Product.id [delete: cascade]
+Ref: ProductMedia.product_id > Product.id [delete: cascade]
+Ref: InventoryItem.shop_id > Shop.id [delete: cascade]
+Ref: InventoryItem.variant_id - ProductVariant.id [delete: cascade]
+Ref: StockHolding.shop_id > Shop.id
+Ref: StockHolding.inventory_item_id > InventoryItem.id
+Ref: StockHolding.order_id > Order.id [delete: cascade]
+Ref: InventoryLedger.shop_id > Shop.id
+Ref: InventoryLedger.inventory_item_id > InventoryItem.id
+Ref: InventoryLedger.order_id > Order.id [delete: set null]
+Ref: InventoryLedger.actor_id > User.id [delete: set null]
+Ref: Policy.shop_id > Shop.id [delete: cascade]
+Ref: FAQEntry.shop_id > Shop.id [delete: cascade]
+Ref: Customer.shop_id > Shop.id [delete: cascade]
+Ref: Customer.channel_id > Channel.id [delete: cascade]
+Ref: Conversation.shop_id > Shop.id [delete: cascade]
+Ref: Conversation.channel_id > Channel.id
+Ref: Conversation.customer_id > Customer.id
+Ref: Conversation.assigned_to_id > User.id [delete: set null]
+Ref: Message.shop_id > Shop.id
+Ref: Message.channel_id > Channel.id
+Ref: Message.conversation_id > Conversation.id [delete: cascade]
+Ref: Message.sender_user_id > User.id [delete: set null]
+Ref: Order.shop_id > Shop.id [delete: cascade]
+Ref: Order.conversation_id > Conversation.id [delete: set null]
+Ref: Order.customer_id > Customer.id [delete: set null]
+Ref: Order.created_by_user_id > User.id [delete: set null]
+Ref: OrderItem.order_id > Order.id [delete: cascade]
+Ref: OrderItem.variant_id > ProductVariant.id
+Ref: IdempotencyKey.shop_id > Shop.id [delete: cascade]
+Ref: KnowledgeChunk.shop_id > Shop.id [delete: cascade]
+Ref: AiFeedbackDataset.shop_id > Shop.id [delete: cascade]
+Ref: AiFeedbackDataset.conversation_id > Conversation.id
+Ref: AiFeedbackDataset.order_id > Order.id [delete: set null]
+Ref: AiFeedbackDataset.knowledge_chunk_id > KnowledgeChunk.id [delete: set null]
+Ref: AiFeedbackDataset.resolved_by_user_id > User.id
+Ref: AuditLog.shop_id > Shop.id [delete: cascade]
+Ref: AuditLog.actor_id > User.id [delete: set null]
+Ref: Notification.shop_id > Shop.id [delete: cascade]
+Ref: Notification.user_id > User.id [delete: cascade]
